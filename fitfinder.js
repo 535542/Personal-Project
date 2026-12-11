@@ -87,6 +87,56 @@
     return crypto.randomUUID?.() || `item-${Date.now()}-${Math.random()}`;
   }
 
+  // Store a smaller JPEG copy so a batch of wardrobe photos is less likely to
+  // exceed the browser's local storage limit. The original file stays untouched.
+  function compressPhoto(file) {
+    return new Promise((resolve, reject) => {
+      const source = URL.createObjectURL(file);
+      const image = new Image();
+
+      image.onload = () => {
+        try {
+          const maxSize = 1200;
+          const scale = Math.min(1, maxSize / Math.max(image.naturalWidth, image.naturalHeight));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+          const context = canvas.getContext("2d");
+          if (!context) throw new Error("Canvas is unavailable");
+
+          context.fillStyle = "#ffffff";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+          URL.revokeObjectURL(source);
+
+          canvas.toBlob(blob => {
+            if (!blob) return reject(new Error("Could not compress photo"));
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error("Could not read compressed photo"));
+            reader.readAsDataURL(blob);
+          }, "image/jpeg", 0.8);
+        } catch (error) {
+          URL.revokeObjectURL(source);
+          reject(error);
+        }
+      };
+
+      image.onerror = () => {
+        URL.revokeObjectURL(source);
+        reject(new Error("Could not load photo"));
+      };
+      image.src = source;
+    });
+  }
+
+  function safePhotoSource(value) {
+    return typeof value === "string" &&
+      /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,[a-z0-9+/]+=*$/i.test(value)
+      ? value
+      : "";
+  }
+
   function openDialog(selector) {
     const dialog = $(selector);
     if (dialog && !dialog.open) dialog.showModal();
@@ -201,8 +251,8 @@
       <article class="clothing-card" data-id="${escapeHTML(item.id)}"
         style="animation-delay:${Math.min(index * 45, 350)}ms">
         <div class="clothing-image" style="background:${item.bg || "#e9e5da"}">
-          ${item.photo
-            ? `<img src="${item.photo}" alt="${escapeHTML(item.name)}">`
+          ${safePhotoSource(item.photo)
+            ? `<img src="${safePhotoSource(item.photo)}" alt="${escapeHTML(item.name)}">`
             : `<span class="clothing-emoji">${escapeHTML(item.emoji || emojis[item.category] || "✳")}</span>`}
           <span class="category-tag">${escapeHTML(item.category)}</span>
           <button class="favorite-button" data-favorite="${escapeHTML(item.id)}"
@@ -252,7 +302,47 @@
   $("#hero-add").addEventListener("click", () => openDialog("#add-dialog"));
   $("#upload-more").addEventListener("click", () => openDialog("#add-dialog"));
 
-  $("#bulk-photos").addEventListener("change", async event => {
+  const bulkPhotosInput = $("#bulk-photos");
+  const uploadZone = $(".upload-zone");
+
+  // A browser normally opens a dropped file as a new page. Cancel that default
+  // navigation and pass dropped files into the same handler as file selection.
+  uploadZone.addEventListener("dragover", event => {
+    const types = Array.from(event.dataTransfer?.types || []);
+    if (!types.includes("Files")) return;
+
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    uploadZone.classList.add("dragging");
+  });
+
+  uploadZone.addEventListener("dragleave", event => {
+    if (!uploadZone.contains(event.relatedTarget)) {
+      uploadZone.classList.remove("dragging");
+    }
+  });
+
+  uploadZone.addEventListener("drop", event => {
+    const files = Array.from(event.dataTransfer?.files || []);
+    if (!files.length) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    uploadZone.classList.remove("dragging");
+
+    try {
+      const transfer = new DataTransfer();
+      files.forEach(file => transfer.items.add(file));
+      bulkPhotosInput.files = transfer.files;
+      bulkPhotosInput.dispatchEvent(new Event("change", { bubbles: true }));
+    } catch {
+      toast("Could not add those files. Click the upload area to select them instead.");
+    }
+  });
+
+  uploadZone.addEventListener("dragend", () => uploadZone.classList.remove("dragging"));
+
+  bulkPhotosInput.addEventListener("change", async event => {
     const area = $("#bulk-preview");
     const status = $("#bulk-status");
     const saveButton = $("#bulk-save");
@@ -282,12 +372,13 @@
 
     area.innerHTML = `<p class="muted">Preparing ${imageFiles.length} photo(s)…</p>`;
 
-    const photos = await Promise.all(imageFiles.map(file => new Promise(resolve => {
-      const reader = new FileReader();
-      reader.onload = () => resolve({ file, data: reader.result });
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(file);
-    })));
+    const photos = await Promise.all(imageFiles.map(async file => {
+      try {
+        return { file, data: await compressPhoto(file) };
+      } catch {
+        return null;
+      }
+    }));
 
     const goodPhotos = photos.filter(Boolean);
 
@@ -430,9 +521,9 @@
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => createItem(reader.result);
-    reader.readAsDataURL(file);
+    compressPhoto(file)
+      .then(createItem)
+      .catch(() => toast("Could not read this photo. Try another image."));
   });
 
   $("#show-single-form").addEventListener("click", () => {
@@ -448,8 +539,8 @@
 
     $("#detail-content").innerHTML = `
       <div class="detail-image" style="background:${item.bg || "#e9e5da"}">
-        ${item.photo
-          ? `<img src="${item.photo}" alt="${escapeHTML(item.name)}">`
+        ${safePhotoSource(item.photo)
+          ? `<img src="${safePhotoSource(item.photo)}" alt="${escapeHTML(item.name)}">`
           : `<span>${escapeHTML(item.emoji || "✳")}</span>`}
       </div>
       <span class="eyebrow">${escapeHTML(item.category)} · ${escapeHTML(item.color)}</span>
@@ -531,39 +622,102 @@
   }
 
   // Outfit of the Day
-  function outfitScore(item, activity, weather, style) {
-    let score = Math.random() * 2;
-    const words = `${item.name} ${item.notes || ""}`.toLowerCase();
+  const styleSignals = {
+    comfy: /soft|comfy|comfortable|relaxed|oversized|casual|lounge|sweat/,
+    streetwear: /street|baggy|oversized|hoodie|sneaker|cargo|graphic|denim/,
+    minimal: /basic|classic|plain|simple|neutral|white|black|grey|cream/,
+    playful: /bright|colour|color|print|graphic|statement|pink|red|yellow|purple/
+  };
 
-    const matches = {
-      comfy: /soft|comfy|comfortable|relaxed|oversized|casual/,
-      streetwear: /street|baggy|oversized|hoodie|sneaker|cargo|graphic/,
-      minimal: /basic|classic|plain|simple|neutral|white|black/,
-      playful: /bright|colour|color|print|graphic|statement|pink|red/
-    };
+  const activitySignals = {
+    school: { match: /comfy|casual|basic|sneaker|hoodie|backpack|everyday/, avoid: /heels|formal|party/ },
+    casual: { match: /casual|everyday|relaxed|tee|jeans|sneaker/, avoid: /formal|stiff/ },
+    sport: { match: /sport|running|training|sneaker|active|athletic|performance|leggings|shorts/, avoid: /wool|formal|heels|jeans/ },
+    party: { match: /smart|dress|statement|party|blouse|skirt|heels|boots|formal/, avoid: /gym|training|pajama|slippers/ },
+    outdoor: { match: /outdoor|hiking|walking|boot|waterproof|windproof|rain|backpack|jacket|layer/, avoid: /heels|delicate|formal/ },
+    home: { match: /soft|comfy|comfortable|relaxed|lounge|sweatshirt|sweatpants|hoodie|slippers/, avoid: /formal|heels|stiff/ }
+  };
 
-    if (matches[style]?.test(words)) score += 4;
-    if (activity === "sport" && /sport|running|training|sneaker|active/.test(words)) score += 4;
-    if (activity === "party" && /smart|dress|statement|party|nice/.test(words)) score += 3;
-    if (activity === "school" && /comfy|casual|basic|sneaker|hoodie/.test(words)) score += 2;
-    if (weather === "cold" && /warm|wool|coat|jacket|hoodie|knit/.test(words)) score += 4;
-    if (weather === "rainy" && /waterproof|rain|boot|jacket/.test(words)) score += 4;
-    if (weather === "hot" && /light|linen|short|cotton|tee/.test(words)) score += 3;
-    if (weather === "windy" && /jacket|coat|hoodie/.test(words)) score += 2;
-    if (lastOutfit.includes(item.id)) score -= 1.5;
+  const weatherSignals = {
+    cold: {
+      match: /warm|wool|coat|jacket|hoodie|knit|fleece|thermal|thick|scarf|beanie|boot/,
+      avoid: /shorts|sleeveless|tank top|sandals|linen|lightweight/,
+      shoes: /boot|waterproof|leather/
+    },
+    hot: {
+      match: /light|linen|shorts|cotton|tee|tank|breathable|sandals|sleeveless/,
+      avoid: /wool|fleece|thermal|heavy|thick|coat|beanie|scarf|boot/
+    },
+    rainy: {
+      match: /waterproof|rain|water resistant|umbrella|boot|jacket|hood|quick dry/,
+      avoid: /suede|canvas|open toe|sandals|linen/,
+      shoes: /boot|waterproof|quick dry|leather/
+    },
+    windy: {
+      match: /windproof|windbreaker|coat|jacket|hoodie|layer|scarf/,
+      avoid: /lightweight|loose|open toe|sandals/
+    },
+    mild: { match: /cotton|everyday|light jacket|comfortable|sneaker/, avoid: /thermal|heavy|thick|parka/ }
+  };
 
-    return score;
+  const neutralColors = new Set(["Black", "White", "Cream", "Grey", "Brown"]);
+
+  function colorHarmony(color, chosen) {
+    if (!color || color === "Unknown" || color === "Multicolour") return 0;
+    if (!chosen.length) return 0;
+    if (neutralColors.has(color)) return 1.5;
+
+    let score = 0;
+    for (const other of chosen) {
+      if (!other || other === "Unknown" || other === "Multicolour") continue;
+      if (color === other) score += 1.5;
+      else if (neutralColors.has(other)) score += 1.25;
+      else if (
+        (color === "Blue" && other === "Brown") || (color === "Brown" && other === "Blue") ||
+        (color === "Green" && other === "Cream") || (color === "Cream" && other === "Green") ||
+        (color === "Red" && ["Black", "White", "Grey"].includes(other)) ||
+        (other === "Red" && ["Black", "White", "Grey"].includes(color)) ||
+        (color === "Pink" && other === "Grey") || (color === "Grey" && other === "Pink")
+      ) score += 0.75;
+    }
+    return score / chosen.length;
   }
 
-  function choose(category, used, activity, weather, style) {
-    const pool = items
-      .filter(item => item.category === category && !used.has(item.id))
-      .sort((a, b) =>
-        outfitScore(b, activity, weather, style) -
-        outfitScore(a, activity, weather, style)
-      );
+  function outfitScore(item, activity, weather, style, chosenColors = []) {
+    const words = `${item.name || ""} ${item.notes || ""} ${item.color || ""}`.toLowerCase();
+    const activityRule = activitySignals[activity] || activitySignals.casual;
+    const weatherRule = weatherSignals[weather] || weatherSignals.mild;
+    let score = 0;
 
-    return pool[0] || null;
+    if (styleSignals[style]?.test(words)) score += 4;
+    if (activityRule.match.test(words)) score += activity === "sport" || activity === "outdoor" || activity === "home" ? 5 : 3;
+    if (activityRule.avoid.test(words)) score -= 3;
+    if (weatherRule.match.test(words)) score += ["cold", "rainy", "windy"].includes(weather) ? 5 : 3;
+    if (weatherRule.avoid.test(words)) score -= ["hot", "rainy"].includes(weather) ? 5 : 3;
+    if (item.category === "Shoes" && weather === "rainy") {
+      score += weatherRule.shoes?.test(words) ? 4 : -2;
+    }
+    if (lastOutfit.includes(item.id)) score -= 2;
+
+    return score + colorHarmony(item.color, chosenColors);
+  }
+
+  function choose(category, used, activity, weather, style, chosenColors = []) {
+    const ranked = items
+      .filter(item => item.category === category && !used.has(item.id))
+      .map((item, index) => ({ item, score: outfitScore(item, activity, weather, style, chosenColors), index }))
+      .sort((a, b) => b.score - a.score || a.index - b.index);
+
+    if (!ranked.length) return null;
+
+    // When the user asks for another outfit, prefer a different piece if it is
+    // still reasonably suited to the chosen activity and weather.
+    const best = ranked[0];
+    const freshAlternative = ranked.find(candidate =>
+      !lastOutfit.includes(candidate.item.id) && candidate.score >= best.score - 5
+    );
+
+    return (freshAlternative || best).item;
   }
 
   function generateOutfit() {
@@ -580,39 +734,42 @@
     const used = new Set();
     const outfit = [];
     const missing = [];
+    const chosenColors = [];
 
     for (const category of ["Tops", "Bottoms", "Shoes"]) {
-      const item = choose(category, used, activity, weather, style);
+      const item = choose(category, used, activity, weather, style, chosenColors);
 
       if (item) {
         outfit.push(item);
         used.add(item.id);
+        chosenColors.push(item.color);
       } else {
         missing.push(category);
       }
     }
 
     if (["cold", "rainy", "windy"].includes(weather)) {
-      const layer = choose("Outerwear", used, activity, weather, style);
+      const layer = choose("Outerwear", used, activity, weather, style, chosenColors);
 
       if (layer) {
         outfit.push(layer);
         used.add(layer.id);
+        chosenColors.push(layer.color);
       } else {
         missing.push("Outerwear");
       }
-    } else if (Math.random() > 0.45) {
-      const layer = choose("Outerwear", used, activity, weather, style);
-
-      if (layer) {
+    } else {
+      const layer = choose("Outerwear", used, activity, weather, style, chosenColors);
+      if (layer && outfitScore(layer, activity, weather, style, chosenColors) > 1) {
         outfit.push(layer);
         used.add(layer.id);
+        chosenColors.push(layer.color);
       }
     }
 
-    if (Math.random() > 0.35) {
-      const accessory = choose("Accessories", used, activity, weather, style);
-      if (accessory) outfit.push(accessory);
+    const accessory = choose("Accessories", used, activity, weather, style, chosenColors);
+    if (accessory && outfitScore(accessory, activity, weather, style, chosenColors) > 0) {
+      outfit.push(accessory);
     }
 
     lastOutfit = outfit.map(item => item.id);
@@ -627,11 +784,11 @@
     };
 
     const reasons = {
-      cold: "You selected cold weather, so a layer helps.",
-      mild: "A flexible outfit for mild weather.",
-      hot: "You selected hot weather; choose breathable pieces.",
-      rainy: "You selected rain; check that your outerwear and shoes are suitable.",
-      windy: "You selected wind, so consider a wind-resistant layer."
+      cold: "Warm pieces and a layer are prioritised for cold weather.",
+      mild: "Comfortable everyday pieces are prioritised for mild weather.",
+      hot: "Light, breathable pieces are prioritised for hot weather.",
+      rainy: "Water-resistant outerwear and shoes are prioritised when your item details mention them.",
+      windy: "Layers and wind-resistant pieces are prioritised when your item details mention them."
     };
 
     $("#outfit-result").innerHTML = `
@@ -646,8 +803,8 @@
           ? `<div class="outfit-grid">${outfit.map(item => `
             <div class="outfit-piece">
               <div class="outfit-piece-image" style="background:${item.bg || "#e9e5da"}">
-                ${item.photo
-                  ? `<img src="${item.photo}" alt="${escapeHTML(item.name)}">`
+                ${safePhotoSource(item.photo)
+                  ? `<img src="${safePhotoSource(item.photo)}" alt="${escapeHTML(item.name)}">`
                   : `<span>${escapeHTML(item.emoji || "✳")}</span>`}
               </div>
               <strong>${escapeHTML(item.name)}</strong>

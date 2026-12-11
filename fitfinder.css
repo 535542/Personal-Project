@@ -1181,6 +1181,13 @@ a {
   border-color: #a78761;
 }
 
+.upload-zone.dragging {
+  background: #eee2d4;
+  border-color: var(--brown);
+  outline: 3px solid color-mix(in srgb, var(--brown), transparent 78%);
+  outline-offset: 3px;
+}
+
 .upload-zone input {
   position: absolute;
   width: 1px;
